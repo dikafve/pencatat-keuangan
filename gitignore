@@ -1,0 +1,23 @@
+# Rahasia, jangan pernah di-commit (isinya token & app secret)
+.env
+.env.*
+!.env.example
+
+# Database lokal (isinya data pengeluaran lu)
+*.db
+*.db-journal
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
