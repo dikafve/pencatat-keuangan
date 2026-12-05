@@ -1,103 +1,55 @@
+from __future__ import annotations
+
 import hashlib
 import hmac
+import json
 import logging
-import os
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
-import httpx
-from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse
 
-load_dotenv()
-
-import db  # noqa: E402  (setelah load_dotenv supaya DB_PATH kebaca)
-from parser import parse_expense  # noqa: E402
-
-VERIFY_TOKEN = os.environ["VERIFY_TOKEN"]          # string bebas, nanti diisi sama di dashboard Meta
-APP_SECRET = os.environ["APP_SECRET"]              # Meta app > Settings > Basic > App secret
-WA_TOKEN = os.environ["WA_TOKEN"]                  # access token (pakai System User token biar nggak kedaluwarsa)
-PHONE_NUMBER_ID = os.environ["PHONE_NUMBER_ID"]    # ID nomor bisnis/test dari API Setup
-ALLOWED_NUMBERS = {n.strip() for n in os.getenv("ALLOWED_NUMBERS", "").split(",") if n.strip()}
-GRAPH_URL = f"https://graph.facebook.com/v23.0/{PHONE_NUMBER_ID}/messages"
-TZ = ZoneInfo("Asia/Jakarta")
+import bot
+import db
+import wa_client
+from config import Settings, get_settings
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("wa-expense")
 
 app = FastAPI(title="WA Expense Tracker")
-db.init_db()
-
-HELP_TEXT = (
-    "Cara pakai:\n"
-    "• makan siang 25rb\n"
-    "• bensin 50k #transport\n"
-    "• kos 1,5jt\n\n"
-    "Perintah:\n"
-    "• rekap → pengeluaran bulan ini\n"
-    "• rekap lalu → bulan lalu\n"
-    "• hapus → hapus catatan terakhir"
-)
+settings = get_settings()
+db.init_db(settings.db_path)
 
 
-def rupiah(n: int) -> str:
-    return "Rp" + f"{n:,}".replace(",", ".")
+def _current_settings() -> Settings:
+    return getattr(app.state, "settings_override", None) or settings
 
 
-async def send_text(to: str, body: str) -> None:
-    async with httpx.AsyncClient(timeout=10) as client:
-        r = await client.post(
-            GRAPH_URL,
-            headers={"Authorization": f"Bearer {WA_TOKEN}"},
-            json={"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": body}},
+async def process_incoming_text(wa_id: str, msg_id: str, text: str) -> None:
+    cfg = _current_settings()
+    reply = await bot.handle_text_message(wa_id, msg_id, text, cfg)
+    if reply:
+        await wa_client.send_text(wa_id, reply, cfg.wa_token, cfg.phone_number_id)
+
+
+async def process_incoming_image(wa_id: str, msg_id: str, media_id: str, caption: str) -> None:
+    cfg = _current_settings()
+    try:
+        image_bytes, mime_type = await wa_client.download_media(media_id, cfg.wa_token)
+    except Exception as exc:
+        log.error("Gagal download media WA %s: %s", media_id, exc)
+        await wa_client.send_text(
+            wa_id,
+            "Gagal mengunduh foto dari WhatsApp. Coba kirim ulang sebentar lagi ya.",
+            cfg.wa_token,
+            cfg.phone_number_id,
         )
-        if r.status_code >= 400:
-            log.error("Gagal kirim balasan: %s %s", r.status_code, r.text)
+        return
 
+    reply = await bot.handle_image_message(wa_id, msg_id, image_bytes, mime_type, caption, cfg)
+    if reply:
+        await wa_client.send_text(wa_id, reply, cfg.wa_token, cfg.phone_number_id)
 
-def build_recap(wa_id: str, last_month: bool) -> str:
-    now = datetime.now(TZ)
-    year, month = now.year, now.month
-    if last_month:
-        month -= 1
-        if month == 0:
-            year, month = year - 1, 12
-    total, rows = db.monthly_summary(wa_id, year, month)
-    label = f"{month:02d}/{year}"
-    if not rows:
-        return f"Belum ada pengeluaran tercatat untuk {label}."
-    lines = [f"Rekap {label}", f"Total: {rupiah(total)}", ""]
-    lines += [f"• {cat}: {rupiah(amount)} ({n}x)" for cat, amount, n in rows]
-    return "\n".join(lines)
-
-
-async def handle_text(wa_id: str, msg_id: str, text: str) -> None:
-    cmd = text.strip().lower()
-
-    if cmd in {"help", "bantuan", "?", "menu"}:
-        return await send_text(wa_id, HELP_TEXT)
-    if cmd in {"rekap", "rekap ini"}:
-        return await send_text(wa_id, build_recap(wa_id, last_month=False))
-    if cmd in {"rekap lalu", "rekap bulan lalu"}:
-        return await send_text(wa_id, build_recap(wa_id, last_month=True))
-    if cmd in {"hapus", "undo"}:
-        row = db.delete_last(wa_id)
-        msg = f"Dihapus: {row['note']} ({rupiah(row['amount'])})" if row else "Belum ada catatan untuk dihapus."
-        return await send_text(wa_id, msg)
-
-    expense = parse_expense(text)
-    if not expense:
-        return await send_text(wa_id, "Nominalnya nggak kebaca 😅\n\n" + HELP_TEXT)
-
-    saved = db.add_expense(
-        wa_id, msg_id, expense.amount, expense.category, expense.note,
-        datetime.now(TZ).isoformat(timespec="seconds"),
-    )
-    if saved:  # kalau False berarti webhook retry, jangan balas dobel
-        await send_text(wa_id, f"✅ {expense.note} — {rupiah(expense.amount)} [{expense.category}]")
-
-
-# --- Webhook ---------------------------------------------------------------
 
 @app.get("/webhook")
 async def verify(
@@ -105,37 +57,98 @@ async def verify(
     token: str = Query("", alias="hub.verify_token"),
     challenge: str = Query("", alias="hub.challenge"),
 ):
-    """Dipanggil Meta sekali saat lu klik 'Verify and save' di dashboard."""
-    if mode == "subscribe" and hmac.compare_digest(token, VERIFY_TOKEN):
+    """Dipanggil Meta sekali saat klik 'Verify and save' di dashboard."""
+    cfg = _current_settings()
+    if not cfg.verify_token:
+        raise HTTPException(status_code=500, detail="VERIFY_TOKEN belum dikonfigurasi")
+    if mode == "subscribe" and hmac.compare_digest(token, cfg.verify_token):
         return Response(content=challenge, media_type="text/plain")
     raise HTTPException(status_code=403, detail="verify token salah")
 
 
 @app.post("/webhook")
 async def receive(request: Request, background: BackgroundTasks):
-    raw = await request.body()
+    cfg = _current_settings()
+    if not cfg.app_secret:
+        raise HTTPException(status_code=500, detail="APP_SECRET belum dikonfigurasi")
 
-    # pastikan request benar-benar dari Meta
+    raw = await request.body()
     sent_sig = request.headers.get("X-Hub-Signature-256", "")
-    expected = "sha256=" + hmac.new(APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    expected = "sha256=" + hmac.new(cfg.app_secret.encode(), raw, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sent_sig, expected):
         raise HTTPException(status_code=403, detail="signature tidak valid")
 
-    payload = await request.json()
+    payload = json.loads(raw.decode("utf-8"))
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
             for msg in change.get("value", {}).get("messages", []):
-                if msg.get("type") != "text":
-                    continue
-                wa_id = msg["from"]
-                if ALLOWED_NUMBERS and wa_id not in ALLOWED_NUMBERS:
+                wa_id = msg.get("from", "")
+                if cfg.allowed_numbers and wa_id not in cfg.allowed_numbers:
                     log.warning("Pesan dari nomor tak dikenal diabaikan: %s", wa_id)
                     continue
-                background.add_task(handle_text, wa_id, msg["id"], msg["text"]["body"])
 
-    return {"status": "ok"}  # balas cepat, Meta bakal retry kalau lama
+                msg_id = msg.get("id", "")
+                msg_type = msg.get("type")
+
+                if msg_type == "text":
+                    body = msg.get("text", {}).get("body", "")
+                    background.add_task(process_incoming_text, wa_id, msg_id, body)
+                elif msg_type == "image":
+                    img = msg.get("image", {})
+                    media_id = img.get("id", "")
+                    caption = img.get("caption", "")
+                    if media_id:
+                        background.add_task(process_incoming_image, wa_id, msg_id, media_id, caption)
+
+    return {"status": "ok"}
+
+
+@app.get("/", response_class=HTMLResponse)
+async def root():
+    cfg = _current_settings()
+    ai_badge = "Aktif (" + cfg.gemini_model + ")" if cfg.ai_enabled else "Belum aktif (pakai regex fallback)"
+    wa_badge = "Terkonfigurasi" if cfg.wa_configured else "Belum lengkap (isi .env)"
+    return f"""<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WA Pencatat Keuangan</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 32px; }}
+    .card {{ max-width: 560px; margin: 40px auto; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 24px; }}
+    h1 {{ margin-top: 0; font-size: 1.35rem; }}
+    .row {{ display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #334155; }}
+    .row:last-of-type {{ border-bottom: none; }}
+    code {{ background: #0f172a; padding: 2px 6px; border-radius: 6px; color: #38bdf8; }}
+    a {{ color: #38bdf8; text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
+    p.hint {{ color: #94a3b8; font-size: 0.92rem; line-height: 1.5; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>WA Pencatat Keuangan — Server Aktif</h1>
+    <div class="row"><span>Status Server</span><strong>OK</strong></div>
+    <div class="row"><span>Gemini AI / OCR</span><strong>{ai_badge}</strong></div>
+    <div class="row"><span>Meta WhatsApp API</span><strong>{wa_badge}</strong></div>
+    <div class="row"><span>Endpoint Webhook</span><code>/webhook</code></div>
+    <div class="row"><span>Health Check</span><a href="/health">/health</a></div>
+    <div class="row"><span>API Docs</span><a href="/docs">/docs</a></div>
+    <p class="hint">
+      Ini adalah backend webhook WhatsApp. Untuk chat &amp; tes lokal di terminal, jalankan
+      <code>python cli.py</code>.
+    </p>
+  </div>
+</body>
+</html>"""
 
 
 @app.get("/health")
 async def health():
-    return {"ok": True}
+    cfg = _current_settings()
+    return {
+        "ok": True,
+        "ai_enabled": cfg.ai_enabled,
+        "wa_configured": cfg.wa_configured,
+    }
